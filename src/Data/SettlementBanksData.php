@@ -19,14 +19,14 @@ class SettlementBanksData extends Data
         $banks = app(BankRegistry::class)->all();
 
         $collection = array_map(
-            fn (string $swift, array $data) => BankData::from([
-                'code' => $swift,
-                'name' => $data['full_name'],
-                'settlementRails' => array_map(
+            fn (string $swift, array $data) => new BankData(
+                code: $swift,
+                name: $data['full_name'],
+                settlementRails: array_map(
                     fn (string $key) => SettlementRail::from($key),
                     array_keys($data['settlement_rail'] ?? [])
                 ),
-            ]),
+            ),
             array_keys($banks),
             array_values($banks)
         );

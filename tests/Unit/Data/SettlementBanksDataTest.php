@@ -1,5 +1,6 @@
 <?php
 
+use LBHurtado\MoneyIssuer\Support\BankRegistry;
 use LBHurtado\PaymentGateway\Data\SettlementBanksData;
 use LBHurtado\PaymentGateway\Enums\SettlementRail;
 use Spatie\LaravelData\DataCollection;
@@ -11,8 +12,14 @@ beforeEach(function () {
 it('loads banks from the registry', function () {
     $data = SettlementBanksData::cached();
 
-    expect($data->banks)->not->toBeEmpty();
-    expect($data->banks->toCollection()->first())->toHaveProperties(['code', 'name', 'settlementRails']);
+    $registry = app(BankRegistry::class)->all();
+    $swift = array_key_first($registry);
+    $bank = $data->banks->toCollection()->first();
+
+    expect($bank->code)->toBe($swift)
+        ->and($bank->name)->toBe($registry[$swift]['full_name'])
+        ->and(array_map(fn (SettlementRail $rail): string => $rail->value, $bank->settlementRails))
+        ->toBe(array_keys($registry[$swift]['settlement_rail'] ?? []));
 });
 
 it('returns select options', function () {
