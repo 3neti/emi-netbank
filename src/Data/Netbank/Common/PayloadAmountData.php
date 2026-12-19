@@ -24,6 +24,16 @@ class PayloadAmountData extends Data
         }
     }
 
+    /** @param array<string, mixed> $values */
+    public static function fromArray(array $values): self
+    {
+        if (! array_key_exists('amount', $values) && array_key_exists('num', $values)) {
+            $values['amount'] = $values['num'];
+        }
+
+        return self::factory()->withoutMagicalCreation()->from($values);
+    }
+
     public static function fromMoney(Money $money): self
     {
         return new self(
