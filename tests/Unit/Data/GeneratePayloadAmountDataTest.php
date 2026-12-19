@@ -23,15 +23,15 @@ test('the num transformer works for zero num', function () {
     expect($data->toArray()['num'])->toBe('');
 });
 
-test('the num cast works', function () {
+test('the num cast works with either input key', function (string $key) {
     $data = PayloadAmountData::from([
         'cur' => 'PHP',
-        'num' => 1000,
+        $key => 1000,
     ]);
 
     expect($data->toArray()['cur'])->toBe('PHP');
     expect($data->toArray()['num'])->toBe('100000');
-});
+})->with(['num', 'amount']);
 
 test('the fromMoney works', function () {
     $money = Money::of(1000, 'PHP');

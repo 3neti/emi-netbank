@@ -82,7 +82,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         };
 
         $evidence = $requireEvidence && in_array($status, [AccountTransferStatus::Settled, AccountTransferStatus::Rejected], true)
-            ? $this->evidence($response) : null;
+            ? $this->evidence($response, $id, $status) : null;
         if ($requireEvidence && $status === AccountTransferStatus::Settled && $evidence === null) {
             return new AccountTransferResultData(AccountTransferStatus::Uncertain, $id);
         }
@@ -91,7 +91,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
     }
 
     /** @param array<string, mixed> $response */
-    private function evidence(array $response): ?AccountTransferEvidenceData
+    private function evidence(array $response, string $id, AccountTransferStatus $status): ?AccountTransferEvidenceData
     {
         $fields = [data_get($response, 'reference_id'), data_get($response, 'source_account.account_number'),
             data_get($response, 'destination_account.account_number'), data_get($response, 'customer_id'),
@@ -116,6 +116,43 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             $feeMinor += (int) $value;
         }
 
+        if ($status === AccountTransferStatus::Settled && $fields[5] === 'DIRECT'
+            && $fields[4] === 'PHP' && count($fees) === 1 && $feeMinor > 0 && $feeMinor === (int) $amount) {
+            // NetBank can echo the principal in fees. Require the exact ledger debit and credit before treating it as an echo.
+            try {
+                if (! $this->hasMatchingLedgerEntry($fields[1], $fields[0], $id, 'Debit', $amount)
+                    || ! $this->hasMatchingLedgerEntry($fields[2], $fields[0], $id, 'Credit', $amount)) {
+                    return null;
+                }
+            } catch (Throwable) {
+                return null;
+            }
+            $feeMinor = 0;
+        }
+
         return new AccountTransferEvidenceData($fields[0], $fields[1], $fields[2], $fields[3], (int) $amount, $fields[4], $fields[5], $feeMinor);
+    }
+
+    private function hasMatchingLedgerEntry(
+        string $accountNumber,
+        string $reference,
+        string $id,
+        string $direction,
+        string $amount,
+    ): bool {
+        $entries = $this->client->accountTransactionsByReference($accountNumber, $reference);
+        if (count($entries) !== 1) {
+            return false;
+        }
+
+        $entry = $entries[0];
+
+        return ($entry['transaction_id'] ?? null) === $id
+            && ($entry['reference_id'] ?? null) === $reference
+            && ($entry['type'] ?? null) === $direction
+            && ($entry['status'] ?? null) === 'Settled'
+            && ($entry['settlement_rail'] ?? null) === 'DIRECT'
+            && data_get($entry, 'amount.cur') === 'PHP'
+            && data_get($entry, 'amount.num') === $amount;
     }
 }
