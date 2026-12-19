@@ -73,3 +73,36 @@ it('accepts both NetBank idempotency key length boundaries', function (int $leng
 it('registers its account transfer adapter in the provider registry', function (): void {
     expect(config('emi.account_transfer_providers.netbank'))->toBe(NetbankAccountTransferProvider::class);
 });
+
+it('verifies a DIRECT principal echoed as a fee against both exact ledger entries', function (string $case): void {
+    config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
+    $settled = [
+        'transaction_id' => '522283283', 'status' => 'Settled', 'reference_id' => 'reserve-1',
+        'source_account' => ['account_number' => '113-001-00006-8'], 'customer_id' => 'customer-1',
+        'destination_account' => ['account_number' => '113-001-00001-9'],
+        'amount' => ['cur' => 'PHP', 'num' => '1000'], 'settlement_rail' => 'DIRECT',
+        'fees' => [['amount' => ['cur' => 'PHP', 'num' => '1000']]],
+    ];
+    $debit = [...$settled, 'type' => 'Debit'];
+    $credit = [...$settled, 'type' => 'Credit'];
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        'https://netbank.test/v1/transactions/522283283' => Http::response($settled),
+        'https://netbank.test/v1/accounts/113-001-00006-8/transactions?*' => Http::response(['result' => $case === 'additional debit' ? [$debit, $debit] : [$debit]]),
+        'https://netbank.test/v1/accounts/113-001-00001-9/transactions?*' => match ($case) {
+            'missing credit' => Http::response(['result' => null]),
+            'wrong amount' => Http::response(['result' => [[...$credit, 'amount' => ['cur' => 'PHP', 'num' => '900']]]]),
+            'wrong reference' => Http::response(['result' => [[...$credit, 'reference_id' => 'different']]]),
+            'unavailable' => Http::response([], 503),
+            default => Http::response(['result' => [$credit]]),
+        },
+    ]);
+
+    $result = app(NetbankAccountTransferProvider::class)->checkStatus('522283283');
+
+    expect($result->status)->toBe($case === 'matched' ? AccountTransferStatus::Settled : AccountTransferStatus::Uncertain)
+        ->and($result->evidence?->feeMinor)->toBe($case === 'matched' ? 0 : null)
+        ->and($result->providerTransactionId)->toBe('522283283');
+    Http::assertSent(fn ($request) => str_contains($request->url(), '/accounts/113-001-00006-8/transactions?')
+        && str_contains($request->url(), 'reference_id=reserve-1') && $request->method() === 'GET');
+})->with(['matched', 'missing credit', 'wrong amount', 'wrong reference', 'additional debit', 'unavailable']);

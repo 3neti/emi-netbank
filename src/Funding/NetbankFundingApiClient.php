@@ -498,6 +498,29 @@ class NetbankFundingApiClient
         }
     }
 
+    /** @return list<array<string, mixed>> */
+    public function accountTransactionsByReference(string $accountNumber, string $reference): array
+    {
+        $endpoint = str_replace(
+            '{account_number}',
+            rawurlencode($accountNumber),
+            $this->requiredConfig('account_transactions_endpoint'),
+        );
+        $response = $this->api()->get($endpoint, [
+            'reference_id' => $reference,
+            'limit' => 2,
+            'offset' => 0,
+        ]);
+        $this->assertSuccessful($response, 'retrieve-account-transactions');
+        $rows = $response->json('result') ?? $response->json('transactions') ?? [];
+        if (! is_array($rows) || ! array_is_list($rows) || count($rows) > 2
+            || collect($rows)->contains(fn ($row): bool => ! is_array($row))) {
+            throw NetbankFundingRequestFailed::invalidResponse('retrieve-account-transactions');
+        }
+
+        return $rows;
+    }
+
     /** @return array<string, mixed> */
     public function submitAccountTransfer(array $payload, string $idempotencyKey): array
     {
