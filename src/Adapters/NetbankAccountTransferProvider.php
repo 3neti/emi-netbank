@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LBHurtado\PaymentGateway\Adapters;
 
 use InvalidArgumentException;
+use LBHurtado\EmiCore\Contracts\AccountTransferDebitVerifier;
 use LBHurtado\EmiCore\Contracts\IdempotentAccountTransferProvider;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferEvidenceData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
@@ -13,7 +14,7 @@ use LBHurtado\EmiCore\Enums\AccountTransferStatus;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
 use Throwable;
 
-final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider
+final readonly class NetbankAccountTransferProvider implements AccountTransferDebitVerifier, IdempotentAccountTransferProvider
 {
     public const int MIN_IDEMPOTENCY_KEY_LENGTH = 8;
 
@@ -65,6 +66,44 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         }
 
         return $this->result($response, $providerTransactionId, requireEvidence: true);
+    }
+
+    public function verifySettledDebit(AccountTransferRequestData $request, string $providerTransactionId): bool
+    {
+        if ($request->provider !== $this->providerCode() || trim($providerTransactionId) === '') {
+            return false;
+        }
+
+        try {
+            $details = $this->client->accountTransferStatus($providerTransactionId);
+            $debits = $this->client->accountTransactionsByReference($request->sourceAccountNumber, $request->reference);
+
+            return $this->matches($details, $request, $providerTransactionId)
+                && count($debits) === 1 && ($debits[0]['type'] ?? null) === 'Debit'
+                && $this->matches($debits[0], $request, $providerTransactionId);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** @param array<string, mixed> $entry */
+    private function matches(array $entry, AccountTransferRequestData $request, string $id): bool
+    {
+        $fees = $entry['fees'] ?? null;
+
+        return ($entry['transaction_id'] ?? null) === $id
+            && ($entry['reference_id'] ?? null) === $request->reference
+            && ($entry['status'] ?? null) === 'Settled'
+            && ($entry['settlement_rail'] ?? null) === 'DIRECT'
+            && $request->currency === 'PHP'
+            && data_get($entry, 'amount.cur') === 'PHP'
+            && data_get($entry, 'amount.num') === (string) $request->amountMinor
+            && preg_replace('/\D+/', '', (string) data_get($entry, 'source_account.account_number')) === preg_replace('/\D+/', '', $request->sourceAccountNumber)
+            && preg_replace('/\D+/', '', (string) data_get($entry, 'destination_account.account_number')) === preg_replace('/\D+/', '', $request->destinationAccountNumber)
+            && ($entry['customer_id'] ?? null) === $request->sourceCustomerId
+            && ($fees === [] || (is_array($fees) && count($fees) === 1
+                && data_get($fees, '0.amount.cur') === 'PHP'
+                && in_array(data_get($fees, '0.amount.num'), ['0', (string) $request->amountMinor], true)));
     }
 
     /** @param array<string, mixed> $response */

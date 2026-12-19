@@ -106,3 +106,30 @@ it('verifies a DIRECT principal echoed as a fee against both exact ledger entrie
     Http::assertSent(fn ($request) => str_contains($request->url(), '/accounts/113-001-00006-8/transactions?')
         && str_contains($request->url(), 'reference_id=reserve-1') && $request->method() === 'GET');
 })->with(['matched', 'missing credit', 'wrong amount', 'wrong reference', 'additional debit', 'unavailable']);
+
+it('verifies the settled debit against a frozen request without requiring the return credit', function (string $case): void {
+    config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
+    $request = new AccountTransferRequestData('netbank', 'return-1', 'return-key', '113-001-00001-9', 'customer-1', '113-001-00006-8', 1000, 'PHP', 'Reserve', 'Source', 'NETBANK');
+    $detail = [
+        'transaction_id' => '522319596', 'status' => 'Settled', 'reference_id' => 'return-1',
+        'source_account' => ['account_number' => '113-001-00001-9'], 'customer_id' => 'customer-1',
+        'destination_account' => ['account_number' => '113-001-00006-8'],
+        'amount' => ['cur' => 'PHP', 'num' => '1000'], 'settlement_rail' => 'DIRECT',
+        'fees' => [['amount' => ['cur' => 'PHP', 'num' => '1000']]],
+    ];
+    $debit = [...$detail, 'type' => 'Debit'];
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        'https://netbank.test/v1/transactions/522319596' => Http::response($case === 'pending' ? [...$detail, 'status' => 'Pending'] : $detail),
+        'https://netbank.test/v1/accounts/113-001-00001-9/transactions?*' => Http::response(['result' => match ($case) {
+            'missing' => [],
+            'wrong destination' => [[...$debit, 'destination_account' => ['account_number' => '113-001-00001-9']]],
+            'real fee' => [[...$debit, 'fees' => [['amount' => ['cur' => 'PHP', 'num' => '100']]]]],
+            'duplicate' => [$debit, $debit],
+            default => [$debit],
+        }]),
+    ]);
+
+    expect(app(NetbankAccountTransferProvider::class)->verifySettledDebit($request, '522319596'))->toBe($case === 'matched');
+    Http::assertSentCount(3);
+})->with(['matched', 'missing', 'wrong destination', 'real fee', 'duplicate', 'pending']);
