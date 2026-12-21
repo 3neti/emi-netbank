@@ -6,6 +6,7 @@ namespace LBHurtado\PaymentGateway\Adapters;
 
 use InvalidArgumentException;
 use LBHurtado\EmiCore\Contracts\IdempotentAccountTransferProvider;
+use LBHurtado\EmiCore\Contracts\StructuredAccountTransferDebitVerifier;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferEvidenceData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferResultData;
@@ -17,7 +18,7 @@ use LBHurtado\PaymentGateway\Exceptions\NetbankFundingRequestFailed;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
 use Throwable;
 
-final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider, ProvidesNetbankDebitVerification
+final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider, ProvidesNetbankDebitVerification, StructuredAccountTransferDebitVerifier
 {
     public const int MIN_IDEMPOTENCY_KEY_LENGTH = 8;
 
