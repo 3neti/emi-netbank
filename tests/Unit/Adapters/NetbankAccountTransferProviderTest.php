@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use LBHurtado\EmiCore\Contracts\StructuredAccountTransferDebitVerifier;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Enums\AccountTransferDebitVerification;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
@@ -73,7 +74,9 @@ it('accepts both NetBank idempotency key length boundaries', function (int $leng
 })->with([8, 36]);
 
 it('registers its account transfer adapter in the provider registry', function (): void {
-    expect(config('emi.account_transfer_providers.netbank'))->toBe(NetbankAccountTransferProvider::class);
+    $provider = config('emi.account_transfer_providers.netbank');
+    expect($provider)->toBe(NetbankAccountTransferProvider::class)
+        ->and(app($provider))->toBeInstanceOf(StructuredAccountTransferDebitVerifier::class);
 });
 
 it('verifies a DIRECT principal echoed as a fee against both exact ledger entries', function (string $case): void {
