@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
+use LBHurtado\EmiCore\Enums\AccountTransferDebitVerification;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
 use LBHurtado\PaymentGateway\Adapters\NetbankAccountTransferProvider;
 use LBHurtado\PaymentGateway\Enums\NetbankDebitVerification;
@@ -132,12 +133,16 @@ it('verifies the settled debit against a frozen request without requiring the re
     ]);
 
     expect(app(NetbankAccountTransferProvider::class)->verifySettledDebit($request, '522319596'))->toBe($case === 'matched');
-    expect(app(NetbankAccountTransferProvider::class)->inspectSettledDebit($request, '522319596'))->toBe(match ($case) {
+    $expected = match ($case) {
         'matched' => NetbankDebitVerification::Verified,
         'pending' => NetbankDebitVerification::SettlementPending,
         'missing' => NetbankDebitVerification::DebitMissing,
         'unavailable' => NetbankDebitVerification::ProviderUnavailable,
         default => NetbankDebitVerification::ConflictingEvidence,
-    });
+    };
+    $provider = app(NetbankAccountTransferProvider::class);
+    expect($provider->inspectSettledDebit($request, '522319596'))->toBe($expected)
+        ->and($provider->inspectAccountTransferDebit($request, '522319596'))
+        ->toBe(AccountTransferDebitVerification::from($expected->value));
     Http::assertNotSent(fn ($request) => $request->method() !== 'GET' && $request->url() !== 'https://auth.test/token');
 })->with(['matched', 'missing', 'wrong destination', 'real fee', 'duplicate', 'pending', 'unavailable']);
