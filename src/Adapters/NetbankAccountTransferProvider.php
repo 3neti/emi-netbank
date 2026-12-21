@@ -5,16 +5,18 @@ declare(strict_types=1);
 namespace LBHurtado\PaymentGateway\Adapters;
 
 use InvalidArgumentException;
-use LBHurtado\EmiCore\Contracts\AccountTransferDebitVerifier;
 use LBHurtado\EmiCore\Contracts\IdempotentAccountTransferProvider;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferEvidenceData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferResultData;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
+use LBHurtado\PaymentGateway\Contracts\ProvidesNetbankDebitVerification;
+use LBHurtado\PaymentGateway\Enums\NetbankDebitVerification;
+use LBHurtado\PaymentGateway\Exceptions\NetbankFundingRequestFailed;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
 use Throwable;
 
-final readonly class NetbankAccountTransferProvider implements AccountTransferDebitVerifier, IdempotentAccountTransferProvider
+final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider, ProvidesNetbankDebitVerification
 {
     public const int MIN_IDEMPOTENCY_KEY_LENGTH = 8;
 
@@ -70,20 +72,42 @@ final readonly class NetbankAccountTransferProvider implements AccountTransferDe
 
     public function verifySettledDebit(AccountTransferRequestData $request, string $providerTransactionId): bool
     {
+        return $this->inspectSettledDebit($request, $providerTransactionId) === NetbankDebitVerification::Verified;
+    }
+
+    public function inspectSettledDebit(AccountTransferRequestData $request, string $providerTransactionId): NetbankDebitVerification
+    {
         if ($request->provider !== $this->providerCode() || trim($providerTransactionId) === '') {
-            return false;
+            return NetbankDebitVerification::ConflictingEvidence;
         }
 
         try {
             $details = $this->client->accountTransferStatus($providerTransactionId);
-            $debits = $this->client->accountTransactionsByReference($request->sourceAccountNumber, $request->reference);
+            if (in_array($details['status'] ?? null, ['Pending', 'ForSettlement'], true)
+                && $this->matches([...$details, 'status' => 'Settled'], $request, $providerTransactionId)) {
+                return NetbankDebitVerification::SettlementPending;
+            }
+            if (! $this->matches($details, $request, $providerTransactionId)) {
+                return NetbankDebitVerification::ConflictingEvidence;
+            }
 
-            return $this->matches($details, $request, $providerTransactionId)
-                && count($debits) === 1 && ($debits[0]['type'] ?? null) === 'Debit'
-                && $this->matches($debits[0], $request, $providerTransactionId);
+            $debits = $this->client->accountTransactionsByReference($request->sourceAccountNumber, $request->reference);
+        } catch (NetbankFundingRequestFailed $exception) {
+            return ! $exception->invalidResponse && ($exception->status >= 500 || in_array($exception->status, [404, 408, 429], true))
+                ? NetbankDebitVerification::ProviderUnavailable
+                : NetbankDebitVerification::ConflictingEvidence;
         } catch (Throwable) {
-            return false;
+            return NetbankDebitVerification::ProviderUnavailable;
         }
+
+        if ($debits === []) {
+            return NetbankDebitVerification::DebitMissing;
+        }
+
+        return count($debits) === 1 && ($debits[0]['type'] ?? null) === 'Debit'
+            && $this->matches($debits[0], $request, $providerTransactionId)
+            ? NetbankDebitVerification::Verified
+            : NetbankDebitVerification::ConflictingEvidence;
     }
 
     /** @param array<string, mixed> $entry */

@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
 use LBHurtado\PaymentGateway\Adapters\NetbankAccountTransferProvider;
+use LBHurtado\PaymentGateway\Enums\NetbankDebitVerification;
 
 beforeEach(function (): void {
     Cache::clear();
@@ -121,7 +122,7 @@ it('verifies the settled debit against a frozen request without requiring the re
     Http::fake([
         'https://auth.test/token' => Http::response(['access_token' => 'token']),
         'https://netbank.test/v1/transactions/522319596' => Http::response($case === 'pending' ? [...$detail, 'status' => 'Pending'] : $detail),
-        'https://netbank.test/v1/accounts/113-001-00001-9/transactions?*' => Http::response(['result' => match ($case) {
+        'https://netbank.test/v1/accounts/113-001-00001-9/transactions?*' => $case === 'unavailable' ? Http::response([], 503) : Http::response(['result' => match ($case) {
             'missing' => [],
             'wrong destination' => [[...$debit, 'destination_account' => ['account_number' => '113-001-00001-9']]],
             'real fee' => [[...$debit, 'fees' => [['amount' => ['cur' => 'PHP', 'num' => '100']]]]],
@@ -131,5 +132,12 @@ it('verifies the settled debit against a frozen request without requiring the re
     ]);
 
     expect(app(NetbankAccountTransferProvider::class)->verifySettledDebit($request, '522319596'))->toBe($case === 'matched');
-    Http::assertSentCount(3);
-})->with(['matched', 'missing', 'wrong destination', 'real fee', 'duplicate', 'pending']);
+    expect(app(NetbankAccountTransferProvider::class)->inspectSettledDebit($request, '522319596'))->toBe(match ($case) {
+        'matched' => NetbankDebitVerification::Verified,
+        'pending' => NetbankDebitVerification::SettlementPending,
+        'missing' => NetbankDebitVerification::DebitMissing,
+        'unavailable' => NetbankDebitVerification::ProviderUnavailable,
+        default => NetbankDebitVerification::ConflictingEvidence,
+    });
+    Http::assertNotSent(fn ($request) => $request->method() !== 'GET' && $request->url() !== 'https://auth.test/token');
+})->with(['matched', 'missing', 'wrong destination', 'real fee', 'duplicate', 'pending', 'unavailable']);
