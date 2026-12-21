@@ -9,6 +9,7 @@ use LBHurtado\EmiCore\Contracts\IdempotentAccountTransferProvider;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferEvidenceData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferResultData;
+use LBHurtado\EmiCore\Enums\AccountTransferDebitVerification;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
 use LBHurtado\PaymentGateway\Contracts\ProvidesNetbankDebitVerification;
 use LBHurtado\PaymentGateway\Enums\NetbankDebitVerification;
@@ -73,6 +74,11 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
     public function verifySettledDebit(AccountTransferRequestData $request, string $providerTransactionId): bool
     {
         return $this->inspectSettledDebit($request, $providerTransactionId) === NetbankDebitVerification::Verified;
+    }
+
+    public function inspectAccountTransferDebit(AccountTransferRequestData $request, string $providerTransactionId): AccountTransferDebitVerification
+    {
+        return AccountTransferDebitVerification::from($this->inspectSettledDebit($request, $providerTransactionId)->value);
     }
 
     public function inspectSettledDebit(AccountTransferRequestData $request, string $providerTransactionId): NetbankDebitVerification
