@@ -17,6 +17,7 @@ use LBHurtado\PaymentGateway\Console\Commands\TestDisbursementCommand;
 use LBHurtado\PaymentGateway\Console\Commands\TestGCashMemoCommand;
 use LBHurtado\PaymentGateway\Contracts\PaymentGatewayInterface;
 use LBHurtado\PaymentGateway\Contracts\WalletProxy;
+use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingProviderAdapter;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingQrDecoder;
 use LBHurtado\PaymentGateway\Funding\NetbankQrImageDecoder;
@@ -43,6 +44,11 @@ class PaymentGatewayServiceProvider extends ServiceProvider
         if (! config()->has('emi.payout_providers.netbank')) {
             config()->set('emi.payout_providers.netbank', NetbankPayoutProvider::class);
         }
+        $this->app->singleton('emi.account-transfer.two-ledger.netbank', fn ($app): NetbankAccountTransferProvider => new NetbankAccountTransferProvider(
+            $app->make(NetbankFundingApiClient::class),
+            requireBothLedgers: true,
+        ));
+
         if (config('emi.account_transfer_providers.netbank') === null) {
             config()->set('emi.account_transfer_providers.netbank', NetbankAccountTransferProvider::class);
         }
