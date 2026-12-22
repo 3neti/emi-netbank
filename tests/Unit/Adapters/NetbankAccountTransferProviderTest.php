@@ -79,14 +79,15 @@ it('registers its account transfer adapter in the provider registry', function (
         ->and(app($provider))->toBeInstanceOf(StructuredAccountTransferDebitVerifier::class);
 });
 
-it('verifies a DIRECT principal echoed as a fee against both exact ledger entries', function (string $case): void {
+it('verifies a DIRECT principal echoed as a fee or a scoped zero fee against both exact ledger entries', function (string $case, bool $strict): void {
+    Http::preventStrayRequests();
     config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
     $settled = [
         'transaction_id' => '522283283', 'status' => 'Settled', 'reference_id' => 'reserve-1',
         'source_account' => ['account_number' => '113-001-00006-8'], 'customer_id' => 'customer-1',
         'destination_account' => ['account_number' => '113-001-00001-9'],
         'amount' => ['cur' => 'PHP', 'num' => '1000'], 'settlement_rail' => 'DIRECT',
-        'fees' => [['amount' => ['cur' => 'PHP', 'num' => '1000']]],
+        'fees' => [['amount' => ['cur' => 'PHP', 'num' => $strict ? '0' : '1000']]],
     ];
     $debit = [...$settled, 'type' => 'Debit'];
     $credit = [...$settled, 'type' => 'Credit'];
@@ -103,14 +104,15 @@ it('verifies a DIRECT principal echoed as a fee against both exact ledger entrie
         },
     ]);
 
-    $result = app(NetbankAccountTransferProvider::class)->checkStatus('522283283');
+    $adapter = $strict ? app('emi.account-transfer.two-ledger.netbank') : app(NetbankAccountTransferProvider::class);
+    $result = $adapter->checkStatus('522283283');
 
     expect($result->status)->toBe($case === 'matched' ? AccountTransferStatus::Settled : AccountTransferStatus::Uncertain)
         ->and($result->evidence?->feeMinor)->toBe($case === 'matched' ? 0 : null)
         ->and($result->providerTransactionId)->toBe('522283283');
     Http::assertSent(fn ($request) => str_contains($request->url(), '/accounts/113-001-00006-8/transactions?')
         && str_contains($request->url(), 'reference_id=reserve-1') && $request->method() === 'GET');
-})->with(['matched', 'missing credit', 'wrong amount', 'wrong reference', 'additional debit', 'unavailable']);
+})->with(['matched', 'missing credit', 'wrong amount', 'wrong reference', 'additional debit', 'unavailable'])->with([false, true]);
 
 it('verifies the settled debit against a frozen request without requiring the return credit', function (string $case): void {
     config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');

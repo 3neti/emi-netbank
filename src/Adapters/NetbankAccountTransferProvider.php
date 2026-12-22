@@ -24,7 +24,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
     public const int MAX_IDEMPOTENCY_KEY_LENGTH = 36;
 
-    public function __construct(private NetbankFundingApiClient $client) {}
+    public function __construct(private NetbankFundingApiClient $client, private bool $requireBothLedgers = false) {}
 
     public function providerCode(): string
     {
@@ -186,9 +186,14 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             $feeMinor += (int) $value;
         }
 
-        if ($status === AccountTransferStatus::Settled && $fields[5] === 'DIRECT'
-            && $fields[4] === 'PHP' && count($fees) === 1 && $feeMinor > 0 && $feeMinor === (int) $amount) {
-            // NetBank can echo the principal in fees. Require the exact ledger debit and credit before treating it as an echo.
+        $directPhp = $fields[5] === 'DIRECT' && $fields[4] === 'PHP';
+        $principalEcho = count($fees) === 1 && $feeMinor > 0 && $feeMinor === (int) $amount;
+        if ($this->requireBothLedgers && $status === AccountTransferStatus::Settled
+            && (! $directPhp || ($feeMinor !== 0 && ! $principalEcho))) {
+            return null;
+        }
+
+        if ($status === AccountTransferStatus::Settled && $directPhp && ($principalEcho || $this->requireBothLedgers)) {
             try {
                 if (! $this->hasMatchingLedgerEntry($fields[1], $fields[0], $id, 'Debit', $amount)
                     || ! $this->hasMatchingLedgerEntry($fields[2], $fields[0], $id, 'Credit', $amount)) {
