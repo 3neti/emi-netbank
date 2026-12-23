@@ -49,6 +49,11 @@ class PaymentGatewayServiceProvider extends ServiceProvider
             requireBothLedgers: true,
         ));
 
+        $this->app->singleton('emi.account-transfer.sandbox-disburse-detail.netbank', fn ($app): NetbankAccountTransferProvider => new NetbankAccountTransferProvider(
+            $app->make(NetbankFundingApiClient::class),
+            useSandboxDisburseDetail: true,
+        ));
+
         if (config('emi.account_transfer_providers.netbank') === null) {
             config()->set('emi.account_transfer_providers.netbank', NetbankAccountTransferProvider::class);
         }
