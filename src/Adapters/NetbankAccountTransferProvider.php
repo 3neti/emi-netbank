@@ -24,7 +24,11 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
     public const int MAX_IDEMPOTENCY_KEY_LENGTH = 36;
 
-    public function __construct(private NetbankFundingApiClient $client, private bool $requireBothLedgers = false) {}
+    public function __construct(
+        private NetbankFundingApiClient $client,
+        private bool $requireBothLedgers = false,
+        private bool $useSandboxDisburseDetail = false,
+    ) {}
 
     public function providerCode(): string
     {
@@ -140,7 +144,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
     /** @param array<string, mixed> $response */
     private function result(array $response, ?string $expectedId = null, bool $requireEvidence = false): AccountTransferResultData
     {
-        $id = $response['transaction_id'] ?? $expectedId;
+        $id = $response['transaction_id'] ?? ($this->useSandboxDisburseDetail ? null : $expectedId);
         if (! is_string($id) || trim($id) === '' || ($expectedId !== null && ! hash_equals($expectedId, $id))) {
             return new AccountTransferResultData(AccountTransferStatus::Uncertain, $expectedId);
         }
@@ -191,6 +195,17 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         if ($this->requireBothLedgers && $status === AccountTransferStatus::Settled
             && (! $directPhp || ($feeMinor !== 0 && ! $principalEcho))) {
             return null;
+        }
+
+        if ($this->useSandboxDisburseDetail && $status === AccountTransferStatus::Settled) {
+            if (! $directPhp
+                || ! in_array($fields[1], ['113-001-00006-8', '113001000068'], true)
+                || ! in_array($fields[2], ['113-001-00001-9', '113001000019'], true)
+                || ! array_is_list($fees) || count($fees) > 1 || ($feeMinor !== 0 && ! $principalEcho)) {
+                return null;
+            }
+
+            return new AccountTransferEvidenceData($fields[0], $fields[1], $fields[2], $fields[3], (int) $amount, 'PHP', 'DIRECT', 0);
         }
 
         if ($status === AccountTransferStatus::Settled && $directPhp && ($principalEcho || $this->requireBothLedgers)) {

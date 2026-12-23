@@ -151,3 +151,39 @@ it('verifies the settled debit against a frozen request without requiring the re
         ->toBe(AccountTransferDebitVerification::from($expected->value));
     Http::assertNotSent(fn ($request) => $request->method() !== 'GET' && $request->url() !== 'https://auth.test/token');
 })->with(['matched', 'missing', 'wrong destination', 'real fee', 'duplicate', 'pending', 'unavailable']);
+
+it('checks the scoped 527670806 Disburse detail without account history', function (array $override, AccountTransferStatus $expected): void {
+    $detail = [
+        'transaction_id' => '527670806', 'status' => 'SETTLED', 'reference_id' => 'rsv-3e0bc2088a4fe669748d7d42ebfe6331',
+        'source_account' => ['account_number' => '113-001-00006-8'], 'customer_id' => 'fixture-customer',
+        'destination_account' => ['account_number' => '113-001-00001-9'], 'settlement_rail' => 'DIRECT',
+        'amount' => ['cur' => 'PHP', 'num' => '2500'], 'fees' => [['amount' => ['cur' => 'PHP', 'num' => '0']]],
+    ];
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        'https://netbank.test/v1/transactions/527670806' => Http::response(array_replace($detail, $override)),
+    ]);
+
+    $result = app('emi.account-transfer.sandbox-disburse-detail.netbank')->checkStatus('527670806');
+    expect($result->status)->toBe($expected);
+    if ($expected === AccountTransferStatus::Settled) {
+        expect($result->evidence->reference)->toBe($detail['reference_id'])
+            ->and($result->evidence->feeMinor)->toBe(0)
+            ->and($result->evidence->amountMinor)->toBe(2500);
+    } else {
+        expect($result->evidence)->toBeNull();
+    }
+    Http::assertSentCount(2);
+})->with([
+    'explicit zero' => [[], AccountTransferStatus::Settled],
+    'principal echo' => [['fees' => [['amount' => ['cur' => 'PHP', 'num' => '2500']]]], AccountTransferStatus::Settled],
+    'real fee' => [['fees' => [['amount' => ['cur' => 'PHP', 'num' => '50']]]], AccountTransferStatus::Uncertain],
+    'pending' => [['status' => 'Pending'], AccountTransferStatus::Pending],
+    'missing identity' => [['transaction_id' => null], AccountTransferStatus::Uncertain],
+    'rejection without identity' => [['status' => 'Rejected', 'transaction_id' => null], AccountTransferStatus::Uncertain],
+    'different identity' => [['transaction_id' => '527670807'], AccountTransferStatus::Uncertain],
+    'different source' => [['source_account' => ['account_number' => '113-001-00007-6']], AccountTransferStatus::Uncertain],
+    'different destination' => [['destination_account' => ['account_number' => '113-001-00006-8']], AccountTransferStatus::Uncertain],
+    'different rail' => [['settlement_rail' => 'INSTAPAY'], AccountTransferStatus::Uncertain],
+    'different currency' => [['amount' => ['cur' => 'USD', 'num' => '2500']], AccountTransferStatus::Uncertain],
+]);
