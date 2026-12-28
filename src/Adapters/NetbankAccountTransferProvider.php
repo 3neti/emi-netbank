@@ -13,6 +13,7 @@ use LBHurtado\EmiCore\Data\Providers\AccountTransferResultData;
 use LBHurtado\EmiCore\Enums\AccountTransferDebitVerification;
 use LBHurtado\EmiCore\Enums\AccountTransferStatus;
 use LBHurtado\PaymentGateway\Contracts\ProvidesNetbankDebitVerification;
+use LBHurtado\PaymentGateway\Data\NetbankAccountTransferCheckResult;
 use LBHurtado\PaymentGateway\Enums\NetbankDebitVerification;
 use LBHurtado\PaymentGateway\Exceptions\NetbankFundingRequestFailed;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
@@ -70,7 +71,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         try {
             $response = $this->client->accountTransferStatus($providerTransactionId);
         } catch (Throwable) {
-            return new AccountTransferResultData(AccountTransferStatus::Uncertain, $providerTransactionId);
+            return new NetbankAccountTransferCheckResult(AccountTransferStatus::Uncertain, $providerTransactionId, null, 'transfer_lookup_failed');
         }
 
         return $this->result($response, $providerTransactionId, requireEvidence: true);
@@ -146,7 +147,9 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
     {
         $id = $response['transaction_id'] ?? ($this->useSandboxDisburseDetail ? null : $expectedId);
         if (! is_string($id) || trim($id) === '' || ($expectedId !== null && ! hash_equals($expectedId, $id))) {
-            return new AccountTransferResultData(AccountTransferStatus::Uncertain, $expectedId);
+            return $requireEvidence
+                ? new NetbankAccountTransferCheckResult(AccountTransferStatus::Uncertain, $expectedId, null, 'transaction_id_mismatch')
+                : new AccountTransferResultData(AccountTransferStatus::Uncertain, $expectedId);
         }
         $status = match (strtolower((string) ($response['status'] ?? ''))) {
             'settled' => AccountTransferStatus::Settled,
@@ -155,17 +158,26 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             default => AccountTransferStatus::Uncertain,
         };
 
-        $evidence = $requireEvidence && in_array($status, [AccountTransferStatus::Settled, AccountTransferStatus::Rejected], true)
-            ? $this->evidence($response, $id, $status) : null;
-        if ($requireEvidence && $status === AccountTransferStatus::Settled && $evidence === null) {
-            return new AccountTransferResultData(AccountTransferStatus::Uncertain, $id);
+        if (! $requireEvidence) {
+            return new AccountTransferResultData($status, $id);
         }
 
-        return new AccountTransferResultData($status, $id, $evidence);
+        $outcome = match ($status) {
+            AccountTransferStatus::Pending => 'transfer_pending',
+            AccountTransferStatus::Uncertain => 'transfer_status_unknown',
+            default => 'transfer_details_invalid',
+        };
+        $evidence = in_array($status, [AccountTransferStatus::Settled, AccountTransferStatus::Rejected], true)
+            ? $this->evidence($response, $id, $status, $outcome) : null;
+        if ($status === AccountTransferStatus::Settled && $evidence === null) {
+            $status = AccountTransferStatus::Uncertain;
+        }
+
+        return new NetbankAccountTransferCheckResult($status, $id, $evidence, $outcome);
     }
 
     /** @param array<string, mixed> $response */
-    private function evidence(array $response, string $id, AccountTransferStatus $status): ?AccountTransferEvidenceData
+    private function evidence(array $response, string $id, AccountTransferStatus $status, string &$outcome): ?AccountTransferEvidenceData
     {
         $fields = [data_get($response, 'reference_id'), data_get($response, 'source_account.account_number'),
             data_get($response, 'destination_account.account_number'), data_get($response, 'customer_id'),
@@ -194,6 +206,8 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         $principalEcho = count($fees) === 1 && $feeMinor > 0 && $feeMinor === (int) $amount;
         if ($this->requireBothLedgers && $status === AccountTransferStatus::Settled
             && (! $directPhp || ($feeMinor !== 0 && ! $principalEcho))) {
+            $outcome = 'rail_currency_or_fee_mismatch';
+
             return null;
         }
 
@@ -205,34 +219,47 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
                 return null;
             }
 
+            $outcome = 'settled_disburse_detail';
+
             return new AccountTransferEvidenceData($fields[0], $fields[1], $fields[2], $fields[3], (int) $amount, 'PHP', 'DIRECT', 0);
         }
 
         if ($status === AccountTransferStatus::Settled && $directPhp && ($principalEcho || $this->requireBothLedgers)) {
-            try {
-                if (! $this->hasMatchingLedgerEntry($fields[1], $fields[0], $id, 'Debit', $amount)
-                    || ! $this->hasMatchingLedgerEntry($fields[2], $fields[0], $id, 'Credit', $amount)) {
-                    return null;
-                }
-            } catch (Throwable) {
+            $outcome = $this->ledgerOutcome($fields[1], $fields[0], $id, 'Debit', $amount);
+            if ($outcome !== 'debit_verified') {
+                return null;
+            }
+            $outcome = $this->ledgerOutcome($fields[2], $fields[0], $id, 'Credit', $amount);
+            if ($outcome !== 'credit_verified') {
                 return null;
             }
             $feeMinor = 0;
+            $outcome = 'both_ledgers_verified';
+        } else {
+            $outcome = $status === AccountTransferStatus::Rejected ? 'transfer_rejected' : 'transfer_details_verified';
         }
 
         return new AccountTransferEvidenceData($fields[0], $fields[1], $fields[2], $fields[3], (int) $amount, $fields[4], $fields[5], $feeMinor);
     }
 
-    private function hasMatchingLedgerEntry(
+    private function ledgerOutcome(
         string $accountNumber,
         string $reference,
         string $id,
         string $direction,
         string $amount,
-    ): bool {
-        $entries = $this->client->accountTransactionsByReference($accountNumber, $reference);
+    ): string {
+        $side = strtolower($direction);
+        try {
+            $entries = $this->client->accountTransactionsByReference($accountNumber, $reference);
+        } catch (Throwable) {
+            return $side.'_lookup_failed';
+        }
+        if ($entries === []) {
+            return $side.'_missing';
+        }
         if (count($entries) !== 1) {
-            return false;
+            return $side.'_conflicting';
         }
 
         $entry = $entries[0];
@@ -243,6 +270,8 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             && ($entry['status'] ?? null) === 'Settled'
             && ($entry['settlement_rail'] ?? null) === 'DIRECT'
             && data_get($entry, 'amount.cur') === 'PHP'
-            && data_get($entry, 'amount.num') === $amount;
+            && data_get($entry, 'amount.num') === $amount
+            ? $side.'_verified'
+            : $side.'_conflicting';
     }
 }
