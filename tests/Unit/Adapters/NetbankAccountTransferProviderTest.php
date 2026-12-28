@@ -109,7 +109,14 @@ it('verifies a DIRECT principal echoed as a fee or a scoped zero fee against bot
 
     expect($result->status)->toBe($case === 'matched' ? AccountTransferStatus::Settled : AccountTransferStatus::Uncertain)
         ->and($result->evidence?->feeMinor)->toBe($case === 'matched' ? 0 : null)
-        ->and($result->providerTransactionId)->toBe('522283283');
+        ->and($result->providerTransactionId)->toBe('522283283')
+        ->and($result->evidenceOutcome)->toBe(match ($case) {
+            'matched' => 'both_ledgers_verified',
+            'missing credit' => 'credit_missing',
+            'additional debit' => 'debit_conflicting',
+            'unavailable' => 'credit_lookup_failed',
+            default => 'credit_conflicting',
+        });
     Http::assertSent(fn ($request) => str_contains($request->url(), '/accounts/113-001-00006-8/transactions?')
         && str_contains($request->url(), 'reference_id=reserve-1') && $request->method() === 'GET');
 })->with(['matched', 'missing credit', 'wrong amount', 'wrong reference', 'additional debit', 'unavailable'])->with([false, true]);
