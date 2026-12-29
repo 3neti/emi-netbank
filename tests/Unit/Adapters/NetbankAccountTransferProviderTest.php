@@ -194,3 +194,35 @@ it('checks the scoped 527670806 Disburse detail without account history', functi
     'different rail' => [['settlement_rail' => 'INSTAPAY'], AccountTransferStatus::Uncertain],
     'different currency' => [['amount' => ['cur' => 'USD', 'num' => '2500']], AccountTransferStatus::Uncertain],
 ]);
+
+it('requires exact zero-fee evidence on the transfer record and source debit', function (mixed $detailFees, mixed $debitFees, bool $verified): void {
+    config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
+    $source = '113-001-00006-8';
+    $destination = '113-001-00001-9';
+    $transaction = '533572680';
+    $request = new AccountTransferRequestData('netbank', 'escrow-1', 'escrow-key', $source, 'customer-1', $destination, 2700, 'PHP', 'Source', 'Escrow', 'NETBANK');
+    $detail = [
+        'transaction_id' => $transaction, 'status' => 'Settled', 'reference_id' => 'escrow-1',
+        'source_account' => ['account_number' => $source], 'customer_id' => 'customer-1',
+        'destination_account' => ['account_number' => $destination],
+        'amount' => ['cur' => 'PHP', 'num' => '2700'], 'settlement_rail' => 'DIRECT',
+    ];
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        "https://netbank.test/v1/transactions/{$transaction}" => Http::response([...$detail, 'fees' => $detailFees]),
+        "https://netbank.test/v1/accounts/{$source}/transactions?*" => Http::response(['result' => [
+            [...$detail, 'type' => 'Debit', 'fees' => $debitFees],
+        ]]),
+    ]);
+
+    expect(app(NetbankAccountTransferProvider::class)->inspectZeroFeeAccountTransferDebit($request, $transaction))
+        ->toBe($verified ? AccountTransferDebitVerification::Verified : AccountTransferDebitVerification::ConflictingEvidence);
+})->with([
+    'empty fee lists' => [[], [], true],
+    'explicit zero' => [[['amount' => ['cur' => 'PHP', 'num' => '0']]], [], true],
+    'principal echo in detail' => [[['amount' => ['cur' => 'PHP', 'num' => '2700']]], [], false],
+    'principal echo in debit' => [[], [['amount' => ['cur' => 'PHP', 'num' => '2700']]], false],
+    'unavailable fee evidence' => [[], null, false],
+    'nonzero fee' => [[], [['amount' => ['cur' => 'PHP', 'num' => '25']]], false],
+]);

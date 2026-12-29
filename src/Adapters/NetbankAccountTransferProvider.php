@@ -6,7 +6,7 @@ namespace LBHurtado\PaymentGateway\Adapters;
 
 use InvalidArgumentException;
 use LBHurtado\EmiCore\Contracts\IdempotentAccountTransferProvider;
-use LBHurtado\EmiCore\Contracts\StructuredAccountTransferDebitVerifier;
+use LBHurtado\EmiCore\Contracts\ZeroFeeAccountTransferDebitVerifier;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferEvidenceData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferRequestData;
 use LBHurtado\EmiCore\Data\Providers\AccountTransferResultData;
@@ -19,7 +19,7 @@ use LBHurtado\PaymentGateway\Exceptions\NetbankFundingRequestFailed;
 use LBHurtado\PaymentGateway\Funding\NetbankFundingApiClient;
 use Throwable;
 
-final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider, ProvidesNetbankDebitVerification, StructuredAccountTransferDebitVerifier
+final readonly class NetbankAccountTransferProvider implements IdempotentAccountTransferProvider, ProvidesNetbankDebitVerification, ZeroFeeAccountTransferDebitVerifier
 {
     public const int MIN_IDEMPOTENCY_KEY_LENGTH = 8;
 
@@ -87,7 +87,17 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         return AccountTransferDebitVerification::from($this->inspectSettledDebit($request, $providerTransactionId)->value);
     }
 
+    public function inspectZeroFeeAccountTransferDebit(AccountTransferRequestData $request, string $providerTransactionId): AccountTransferDebitVerification
+    {
+        return AccountTransferDebitVerification::from($this->inspectDebit($request, $providerTransactionId, requireZeroFee: true)->value);
+    }
+
     public function inspectSettledDebit(AccountTransferRequestData $request, string $providerTransactionId): NetbankDebitVerification
+    {
+        return $this->inspectDebit($request, $providerTransactionId);
+    }
+
+    private function inspectDebit(AccountTransferRequestData $request, string $providerTransactionId, bool $requireZeroFee = false): NetbankDebitVerification
     {
         if ($request->provider !== $this->providerCode() || trim($providerTransactionId) === '') {
             return NetbankDebitVerification::ConflictingEvidence;
@@ -99,7 +109,8 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
                 && $this->matches([...$details, 'status' => 'Settled'], $request, $providerTransactionId)) {
                 return NetbankDebitVerification::SettlementPending;
             }
-            if (! $this->matches($details, $request, $providerTransactionId)) {
+            if (! $this->matches($details, $request, $providerTransactionId)
+                || ($requireZeroFee && ! $this->hasExactZeroFee($details))) {
                 return NetbankDebitVerification::ConflictingEvidence;
             }
 
@@ -118,8 +129,19 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
         return count($debits) === 1 && ($debits[0]['type'] ?? null) === 'Debit'
             && $this->matches($debits[0], $request, $providerTransactionId)
+            && (! $requireZeroFee || $this->hasExactZeroFee($debits[0]))
             ? NetbankDebitVerification::Verified
             : NetbankDebitVerification::ConflictingEvidence;
+    }
+
+    /** @param array<string, mixed> $entry */
+    private function hasExactZeroFee(array $entry): bool
+    {
+        $fees = $entry['fees'] ?? null;
+
+        return $fees === [] || (is_array($fees) && array_is_list($fees) && count($fees) === 1
+            && data_get($fees, '0.amount.cur') === 'PHP'
+            && data_get($fees, '0.amount.num') === '0');
     }
 
     /** @param array<string, mixed> $entry */
