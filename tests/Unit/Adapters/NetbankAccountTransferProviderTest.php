@@ -226,3 +226,53 @@ it('requires exact zero-fee evidence on the transfer record and source debit', f
     'unavailable fee evidence' => [[], null, false],
     'nonzero fee' => [[], [['amount' => ['cur' => 'PHP', 'num' => '25']]], false],
 ]);
+
+it('requires an exact settled source debit when audited Collect shows a credit whose detail is pending', function (string $case, AccountTransferDebitVerification $expected): void {
+    config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
+    $reference = 'rsv-87ce7b39f9726909f08986857209695d';
+    $id = '534778168';
+    $request = new AccountTransferRequestData('netbank', $reference, 'reserve-key', '113-001-00006-8', '2720777', '113-001-00001-9', 10000, 'PHP', 'Reserve', 'Source', 'NETBANK');
+    $detail = [
+        'transaction_id' => $id,
+        'reference_id' => $reference,
+        'status' => 'Pending',
+        'type' => 'Credit',
+        'source_account' => ['account_number' => '113-001-00006-8'],
+        'destination_account' => ['account_number' => '113-001-00001-9'],
+        'customer_id' => '2720777',
+        'amount' => ['cur' => 'PHP', 'num' => '10000'],
+        'settlement_rail' => 'DIRECT',
+        'fees' => [['amount' => ['cur' => 'PHP', 'num' => '10000']]],
+    ];
+    $debit = [...$detail, 'type' => 'Debit', 'status' => 'Settled'];
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        'https://netbank.test/v1/transactions/534778168' => Http::response($case === 'wrong detail'
+            ? [...$detail, 'destination_account' => ['account_number' => '113-001-00007-3']]
+            : $detail),
+        'https://netbank.test/v1/accounts/113-001-00006-8/transactions?*' => Http::response(['result' => match ($case) {
+            'missing' => [],
+            'duplicate' => [$debit, $debit],
+            'still pending' => [[...$debit, 'status' => 'Pending']],
+            'wrong amount' => [[...$debit, 'amount' => ['cur' => 'PHP', 'num' => '9999']]],
+            default => [$debit],
+        }]),
+    ]);
+
+    $provider = app(NetbankAccountTransferProvider::class);
+    expect($provider->inspectAccountTransferDebit($request, $id))->toBe($expected)
+        ->and($provider->verifySettledDebit($request, $id))->toBeFalse()
+        ->and($provider->inspectZeroFeeAccountTransferDebit($request, $id))->toBe(
+            $case === 'wrong detail'
+                ? AccountTransferDebitVerification::ConflictingEvidence
+                : AccountTransferDebitVerification::SettlementPending,
+        );
+    Http::assertNotSent(fn ($request) => $request->method() !== 'GET' && $request->url() !== 'https://auth.test/token');
+})->with([
+    'exact settled debit' => ['matched', AccountTransferDebitVerification::Verified],
+    'missing debit' => ['missing', AccountTransferDebitVerification::DebitMissing],
+    'duplicate debit' => ['duplicate', AccountTransferDebitVerification::ConflictingEvidence],
+    'pending debit' => ['still pending', AccountTransferDebitVerification::ConflictingEvidence],
+    'wrong amount' => ['wrong amount', AccountTransferDebitVerification::ConflictingEvidence],
+    'wrong detail destination' => ['wrong detail', AccountTransferDebitVerification::ConflictingEvidence],
+]);

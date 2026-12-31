@@ -84,7 +84,10 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
     public function inspectAccountTransferDebit(AccountTransferRequestData $request, string $providerTransactionId): AccountTransferDebitVerification
     {
-        return AccountTransferDebitVerification::from($this->inspectSettledDebit($request, $providerTransactionId)->value);
+        // The audited Collect path supplies independent destination-credit evidence.
+        return AccountTransferDebitVerification::from(
+            $this->inspectDebit($request, $providerTransactionId, allowPendingCreditDetail: true)->value,
+        );
     }
 
     public function inspectZeroFeeAccountTransferDebit(AccountTransferRequestData $request, string $providerTransactionId): AccountTransferDebitVerification
@@ -97,20 +100,30 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         return $this->inspectDebit($request, $providerTransactionId);
     }
 
-    private function inspectDebit(AccountTransferRequestData $request, string $providerTransactionId, bool $requireZeroFee = false): NetbankDebitVerification
-    {
+    private function inspectDebit(
+        AccountTransferRequestData $request,
+        string $providerTransactionId,
+        bool $requireZeroFee = false,
+        bool $allowPendingCreditDetail = false,
+    ): NetbankDebitVerification {
         if ($request->provider !== $this->providerCode() || trim($providerTransactionId) === '') {
             return NetbankDebitVerification::ConflictingEvidence;
         }
 
         try {
             $details = $this->client->accountTransferStatus($providerTransactionId);
-            if (in_array($details['status'] ?? null, ['Pending', 'ForSettlement'], true)
-                && $this->matches([...$details, 'status' => 'Settled'], $request, $providerTransactionId)) {
+            $status = $details['status'] ?? null;
+            $pending = in_array($status, ['Pending', 'ForSettlement'], true);
+            $detailForMatch = $pending ? [...$details, 'status' => 'Settled'] : $details;
+            if (! $this->matches($detailForMatch, $request, $providerTransactionId)) {
+                return NetbankDebitVerification::ConflictingEvidence;
+            }
+
+            if ($pending && (! $allowPendingCreditDetail || $status !== 'Pending' || ($details['type'] ?? null) !== 'Credit')) {
                 return NetbankDebitVerification::SettlementPending;
             }
-            if (! $this->matches($details, $request, $providerTransactionId)
-                || ($requireZeroFee && ! $this->hasExactZeroFee($details))) {
+
+            if ($requireZeroFee && ! $this->hasExactZeroFee($details)) {
                 return NetbankDebitVerification::ConflictingEvidence;
             }
 
