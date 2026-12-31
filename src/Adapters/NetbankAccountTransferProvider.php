@@ -29,6 +29,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         private NetbankFundingApiClient $client,
         private bool $requireBothLedgers = false,
         private bool $useSandboxDisburseDetail = false,
+        private bool $usePairedEscrowLedgers = false,
     ) {}
 
     public function providerCode(): string
@@ -202,9 +203,13 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             AccountTransferStatus::Uncertain => 'transfer_status_unknown',
             default => 'transfer_details_invalid',
         };
-        $evidence = in_array($status, [AccountTransferStatus::Settled, AccountTransferStatus::Rejected], true)
+        $pendingCredit = $this->usePairedEscrowLedgers && ($response['status'] ?? null) === 'Pending'
+            && ($response['type'] ?? null) === 'Credit';
+        $evidence = $pendingCredit || in_array($status, [AccountTransferStatus::Settled, AccountTransferStatus::Rejected], true)
             ? $this->evidence($response, $id, $status, $outcome) : null;
-        if ($status === AccountTransferStatus::Settled && $evidence === null) {
+        if ($pendingCredit && $evidence !== null) {
+            $status = AccountTransferStatus::Settled;
+        } elseif ($status === AccountTransferStatus::Settled && $evidence === null) {
             $status = AccountTransferStatus::Uncertain;
         }
 
@@ -239,7 +244,8 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
         $directPhp = $fields[5] === 'DIRECT' && $fields[4] === 'PHP';
         $principalEcho = count($fees) === 1 && $feeMinor > 0 && $feeMinor === (int) $amount;
-        if ($this->requireBothLedgers && $status === AccountTransferStatus::Settled
+        $paired = $this->usePairedEscrowLedgers && $status !== AccountTransferStatus::Rejected;
+        if (($paired || ($this->requireBothLedgers && $status === AccountTransferStatus::Settled))
             && (! $directPhp || ($feeMinor !== 0 && ! $principalEcho))) {
             $outcome = 'rail_currency_or_fee_mismatch';
 
@@ -259,12 +265,13 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
             return new AccountTransferEvidenceData($fields[0], $fields[1], $fields[2], $fields[3], (int) $amount, 'PHP', 'DIRECT', 0);
         }
 
-        if ($status === AccountTransferStatus::Settled && $directPhp && ($principalEcho || $this->requireBothLedgers)) {
-            $outcome = $this->ledgerOutcome($fields[1], $fields[0], $id, 'Debit', $amount);
+        if ($paired || ($status === AccountTransferStatus::Settled && $directPhp && ($principalEcho || $this->requireBothLedgers))) {
+            $identity = $paired ? $response : null;
+            $outcome = $this->ledgerOutcome($fields[1], $fields[0], $id, 'Debit', $amount, $identity);
             if ($outcome !== 'debit_verified') {
                 return null;
             }
-            $outcome = $this->ledgerOutcome($fields[2], $fields[0], $id, 'Credit', $amount);
+            $outcome = $this->ledgerOutcome($fields[2], $fields[0], $id, 'Credit', $amount, $identity);
             if ($outcome !== 'credit_verified') {
                 return null;
             }
@@ -283,6 +290,7 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
         string $id,
         string $direction,
         string $amount,
+        ?array $identity = null,
     ): string {
         $side = strtolower($direction);
         try {
@@ -299,14 +307,42 @@ final readonly class NetbankAccountTransferProvider implements IdempotentAccount
 
         $entry = $entries[0];
 
-        return ($entry['transaction_id'] ?? null) === $id
+        if ($identity !== null && ! $this->pairedLedgerIdentityMatches($entry, $identity, $amount)) {
+            return $side.'_conflicting';
+        }
+
+        $matches = ($entry['transaction_id'] ?? null) === $id
             && ($entry['reference_id'] ?? null) === $reference
             && ($entry['type'] ?? null) === $direction
-            && ($entry['status'] ?? null) === 'Settled'
             && ($entry['settlement_rail'] ?? null) === 'DIRECT'
             && data_get($entry, 'amount.cur') === 'PHP'
-            && data_get($entry, 'amount.num') === $amount
-            ? $side.'_verified'
-            : $side.'_conflicting';
+            && data_get($entry, 'amount.num') === $amount;
+
+        if (! $matches) {
+            return $side.'_conflicting';
+        }
+
+        return match ($entry['status'] ?? null) {
+            'Settled' => $side.'_verified',
+            'Pending', 'ForSettlement' => $identity === null ? $side.'_conflicting' : $side.'_pending',
+            default => $side.'_conflicting',
+        };
+    }
+
+    private function pairedLedgerIdentityMatches(array $entry, array $detail, string $amount): bool
+    {
+        foreach (['source_account.account_number', 'destination_account.account_number'] as $field) {
+            if (preg_replace('/\D+/', '', (string) data_get($entry, $field))
+                !== preg_replace('/\D+/', '', (string) data_get($detail, $field))) {
+                return false;
+            }
+        }
+
+        $fees = $entry['fees'] ?? null;
+
+        return ($entry['customer_id'] ?? null) === $detail['customer_id']
+            && ($fees === [] || (is_array($fees) && array_is_list($fees) && count($fees) === 1
+                && data_get($fees, '0.amount.cur') === 'PHP'
+                && in_array(data_get($fees, '0.amount.num'), ['0', $amount], true)));
     }
 }

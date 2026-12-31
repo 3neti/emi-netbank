@@ -276,3 +276,52 @@ it('requires an exact settled source debit when audited Collect shows a credit w
     'wrong amount' => ['wrong amount', AccountTransferDebitVerification::ConflictingEvidence],
     'wrong detail destination' => ['wrong detail', AccountTransferDebitVerification::ConflictingEvidence],
 ]);
+
+it('requires both exact settled escrow ledger entries even when the credit detail stays pending', function (string $scenario, string $outcome): void {
+    config()->set('payment-gateway.netbank.funding.account_transactions_endpoint', '/v1/accounts/{account_number}/transactions');
+    $detail = [
+        'transaction_id' => '534778168', 'reference_id' => 'fixture-5baq', 'type' => 'Credit', 'status' => 'Pending',
+        'source_account' => ['account_number' => '113-001-00006-8'],
+        'destination_account' => ['account_number' => '113-001-00001-9'],
+        'customer_id' => 'fixture-customer', 'settlement_rail' => 'DIRECT',
+        'amount' => ['cur' => 'PHP', 'num' => '10000'],
+        'fees' => [['amount' => ['cur' => 'PHP', 'num' => '10000']]],
+    ];
+    $debit = [...$detail, 'type' => 'Debit', 'status' => 'Settled'];
+    $credit = [...$detail, 'status' => 'Settled'];
+
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://auth.test/token' => Http::response(['access_token' => 'token']),
+        'https://netbank.test/v1/transactions/534778168' => Http::response($detail),
+        'https://netbank.test/v1/accounts/113-001-00006-8/transactions?*' => Http::response([
+            'result' => $scenario === 'missing debit' ? [] : [$debit],
+        ]),
+        'https://netbank.test/v1/accounts/113-001-00001-9/transactions?*' => Http::response(['result' => match ($scenario) {
+            'missing credit' => [],
+            'duplicate credit' => [$credit, $credit],
+            'pending credit' => [$detail],
+            'wrong currency' => [[...$credit, 'amount' => ['cur' => 'USD', 'num' => '10000']]],
+            'wrong fee' => [[...$credit, 'fees' => [['amount' => ['cur' => 'PHP', 'num' => '25']]]]],
+            'wrong account' => [[...$credit, 'destination_account' => ['account_number' => '113-001-00007-3']]],
+            default => [$credit],
+        }]),
+    ]);
+
+    $provider = app('emi.account-transfer.paired-escrow.netbank');
+    $result = $provider->checkStatus('534778168');
+    expect($result->status)->toBe($scenario === 'matched' ? AccountTransferStatus::Settled : AccountTransferStatus::Pending)
+        ->and($result->evidenceOutcome)->toBe($outcome)
+        ->and($result->evidence?->amountMinor)->toBe($scenario === 'matched' ? 10000 : null)
+        ->and(app(NetbankAccountTransferProvider::class)->checkStatus('534778168')->status)->toBe(AccountTransferStatus::Pending);
+    Http::assertNotSent(fn ($request) => $request->method() !== 'GET' && $request->url() !== 'https://auth.test/token');
+})->with([
+    'both ledgers settled' => ['matched', 'both_ledgers_verified'],
+    'debit missing' => ['missing debit', 'debit_missing'],
+    'credit missing' => ['missing credit', 'credit_missing'],
+    'credit pending' => ['pending credit', 'credit_pending'],
+    'duplicate credits' => ['duplicate credit', 'credit_conflicting'],
+    'wrong currency' => ['wrong currency', 'credit_conflicting'],
+    'wrong fee' => ['wrong fee', 'credit_conflicting'],
+    'wrong account' => ['wrong account', 'credit_conflicting'],
+]);
